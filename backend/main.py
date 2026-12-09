@@ -13,6 +13,7 @@ from pypdf import PdfReader
 import voyageai
 
 from agents.document_ocr import extract_prescription
+from agents.order_delivery import create_order, get_order_status
 from agents.pharmacy_discovery import discover_pharmacies
 from agents.prescription_validation import validate_prescription
 from agents.supervisor import run_supervisor
@@ -91,6 +92,15 @@ class PharmacySearchRequest(BaseModel):
     medicines: List[str]
     pincode: Optional[str] = None
     max_distance_km: Optional[float] = 10.0
+
+
+class OrderRequest(BaseModel):
+    pharmacy_id: str
+    pharmacy_name: str
+    medicines: List[dict]
+    patient_name: str
+    delivery_address: str
+    human_approved: bool = False
 
 
 @app.get("/")
@@ -246,6 +256,28 @@ def search_pharmacies(request: PharmacySearchRequest):
         pincode=request.pincode,
         max_distance_km=request.max_distance_km or 10.0,
     )
+
+
+@app.post("/orders")
+def place_order(request: OrderRequest):
+    if not request.medicines:
+        raise HTTPException(status_code=400, detail="Medicines list cannot be empty.")
+    return create_order(
+        pharmacy_id=request.pharmacy_id,
+        pharmacy_name=request.pharmacy_name,
+        medicines=request.medicines,
+        patient_name=request.patient_name,
+        delivery_address=request.delivery_address,
+        human_approved=request.human_approved,
+    )
+
+
+@app.get("/orders/{order_id}")
+def read_order(order_id: str):
+    order = get_order_status(order_id)
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found.")
+    return order
 
 
 if __name__ == "__main__":
