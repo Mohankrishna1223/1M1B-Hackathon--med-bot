@@ -13,6 +13,7 @@ from pypdf import PdfReader
 import voyageai
 
 from agents.document_ocr import extract_prescription
+from agents.pharmacy_discovery import discover_pharmacies
 from agents.prescription_validation import validate_prescription
 from agents.supervisor import run_supervisor
 
@@ -84,6 +85,12 @@ class ValidatePrescriptionRequest(BaseModel):
     patient_age: Optional[int] = None
     allergies: Optional[List[str]] = None
     conditions: Optional[List[str]] = None
+
+
+class PharmacySearchRequest(BaseModel):
+    medicines: List[str]
+    pincode: Optional[str] = None
+    max_distance_km: Optional[float] = 10.0
 
 
 @app.get("/")
@@ -227,6 +234,17 @@ def validate_prescription_endpoint(request: ValidatePrescriptionRequest):
         patient_age=request.patient_age,
         allergies=request.allergies,
         conditions=request.conditions,
+    )
+
+
+@app.post("/pharmacies/search")
+def search_pharmacies(request: PharmacySearchRequest):
+    if not request.medicines:
+        raise HTTPException(status_code=400, detail="Medicines list cannot be empty.")
+    return discover_pharmacies(
+        medicines=request.medicines,
+        pincode=request.pincode,
+        max_distance_km=request.max_distance_km or 10.0,
     )
 
 
