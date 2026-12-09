@@ -17,6 +17,11 @@ from agents.order_delivery import create_order, get_order_status
 from agents.pharmacy_discovery import discover_pharmacies
 from agents.prescription_validation import validate_prescription
 from agents.supervisor import get_thread_state, run_supervisor
+from services.supabase_client import (
+    list_documents_metadata,
+    save_document_metadata,
+    upload_document_to_storage,
+)
 
 # Load environment variables from root .env
 load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), "..", ".env"))
@@ -210,7 +215,30 @@ async def ingest_document(file: UploadFile = File(...)):
     for i in range(0, len(vectors), batch_size):
         index.upsert(vectors=vectors[i : i + batch_size])
 
-    return {"status": "success", "filename": file.filename, "chunks_ingested": len(chunks)}
+    storage_path = None
+    try:
+        storage_path = upload_document_to_storage(
+            file_bytes=content,
+            filename=file.filename,
+            content_type=file.content_type or "application/octet-stream",
+        )
+        if storage_path:
+            save_document_metadata(
+                file_name=file.filename,
+                mime_type=file.content_type or "application/octet-stream",
+                storage_path=storage_path,
+                document_type="knowledge_base",
+                extracted_data={"chunks_ingested": len(chunks)},
+            )
+    except Exception:
+        pass
+
+    return {
+        "status": "success",
+        "filename": file.filename,
+        "chunks_ingested": len(chunks),
+        "storage_path": storage_path,
+    }
 
 
 @app.post("/orchestrate")
@@ -254,6 +282,11 @@ async def ocr_prescription(file: UploadFile = File(...)):
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
     return extract_prescription(file_bytes=file_bytes, mime_type=content_type)
+
+
+@app.get("/documents")
+def get_documents(limit: int = 50):
+    return {"documents": list_documents_metadata(limit=limit)}
 
 
 @app.post("/validate-prescription")
