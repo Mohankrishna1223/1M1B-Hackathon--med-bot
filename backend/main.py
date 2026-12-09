@@ -13,6 +13,7 @@ from pypdf import PdfReader
 import voyageai
 
 from agents.document_ocr import extract_prescription
+from agents.prescription_validation import validate_prescription
 from agents.supervisor import run_supervisor
 
 # Load environment variables from root .env
@@ -76,6 +77,13 @@ class ChatResponse(BaseModel):
 class OrchestrateRequest(BaseModel):
     query: str
     sector: Optional[str] = "healthcare"
+
+
+class ValidatePrescriptionRequest(BaseModel):
+    medicines: List[dict]
+    patient_age: Optional[int] = None
+    allergies: Optional[List[str]] = None
+    conditions: Optional[List[str]] = None
 
 
 @app.get("/")
@@ -208,6 +216,18 @@ async def ocr_prescription(file: UploadFile = File(...)):
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
     return extract_prescription(file_bytes=file_bytes, mime_type=content_type)
+
+
+@app.post("/validate-prescription")
+def validate_prescription_endpoint(request: ValidatePrescriptionRequest):
+    if not request.medicines:
+        raise HTTPException(status_code=400, detail="Medicines list cannot be empty.")
+    return validate_prescription(
+        medicines=request.medicines,
+        patient_age=request.patient_age,
+        allergies=request.allergies,
+        conditions=request.conditions,
+    )
 
 
 if __name__ == "__main__":
