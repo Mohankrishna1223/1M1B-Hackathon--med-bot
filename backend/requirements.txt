@@ -7,3 +7,5 @@ pinecone
 pypdf
 python-multipart
 pydantic
+langgraph
+langchain-core

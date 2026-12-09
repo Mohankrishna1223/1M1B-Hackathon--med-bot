@@ -12,6 +12,8 @@ from pydantic import BaseModel
 from pypdf import PdfReader
 import voyageai
 
+from agents.supervisor import run_supervisor
+
 # Load environment variables from root .env
 load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), "..", ".env"))
 
@@ -68,6 +70,11 @@ class ChatRequest(BaseModel):
 class ChatResponse(BaseModel):
     answer: str
     sources: List[str]
+
+
+class OrchestrateRequest(BaseModel):
+    query: str
+    sector: Optional[str] = "healthcare"
 
 
 @app.get("/health")
@@ -169,6 +176,14 @@ async def ingest_document(file: UploadFile = File(...)):
         index.upsert(vectors=vectors[i : i + batch_size])
 
     return {"status": "success", "filename": file.filename, "chunks_ingested": len(chunks)}
+
+
+@app.post("/orchestrate")
+def orchestrate(request: OrchestrateRequest):
+    if not request.query.strip():
+        raise HTTPException(status_code=400, detail="Query cannot be empty.")
+    result = run_supervisor(query=request.query, sector=request.sector or "healthcare")
+    return result
 
 
 if __name__ == "__main__":
