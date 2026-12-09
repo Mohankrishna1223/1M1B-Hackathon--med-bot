@@ -25,7 +25,7 @@ def validate_prescription(
     Human-in-the-Loop approval.
     """
     client = _get_gemini_client()
-    model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+    model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
     payload = {
         "medicines": medicines,

@@ -16,13 +16,13 @@ from agents.document_ocr import extract_prescription
 from agents.order_delivery import create_order, get_order_status
 from agents.pharmacy_discovery import discover_pharmacies
 from agents.prescription_validation import validate_prescription
-from agents.supervisor import run_supervisor
+from agents.supervisor import get_thread_state, run_supervisor
 
 # Load environment variables from root .env
 load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), "..", ".env"))
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 VOYAGE_API_KEY = os.getenv("voyage_apikey") or os.getenv("VOYAGE_API_KEY")
 VOYAGE_EMBEDDING_MODEL = os.getenv("VOYAGE_EMBEDDING_MODEL", "voyage-3")
 PINECONE_API_KEY = os.getenv("PINECONE_API_KEY")
@@ -83,6 +83,7 @@ class ChatResponse(BaseModel):
 class OrchestrateRequest(BaseModel):
     query: str
     sector: Optional[str] = "healthcare"
+    thread_id: Optional[str] = "default"
 
 
 class ValidatePrescriptionRequest(BaseModel):
@@ -119,31 +120,35 @@ def chat(request: ChatRequest):
 
     gemini_client, voyage_client, index = get_clients()
 
-    # 1. Embed the user query using Voyage AI
-    embed_result = voyage_client.embed(
-        [request.query],
-        model=VOYAGE_EMBEDDING_MODEL,
-        input_type="query",
-    )
-    query_vector = embed_result.embeddings[0]
-
-    # 2. Query Pinecone for relevant Medicare context
-    search_results = index.query(
-        vector=query_vector,
-        top_k=request.top_k,
-        include_metadata=True,
-    )
-
     contexts = []
     sources = []
-    for match in search_results.get("matches", []):
-        metadata = match.get("metadata", {})
-        text = metadata.get("text", "")
-        source = metadata.get("source", "unknown")
-        if text:
-            contexts.append(text)
-        if source not in sources:
-            sources.append(source)
+    try:
+        # 1. Embed the user query using Voyage AI
+        embed_result = voyage_client.embed(
+            [request.query],
+            model=VOYAGE_EMBEDDING_MODEL,
+            input_type="query",
+        )
+        query_vector = embed_result.embeddings[0]
+
+        # 2. Query Pinecone for relevant Medicare context
+        search_results = index.query(
+            vector=query_vector,
+            top_k=request.top_k,
+            include_metadata=True,
+        )
+
+        for match in search_results.get("matches", []):
+            metadata = match.get("metadata", {})
+            text = metadata.get("text", "")
+            source = metadata.get("source", "unknown")
+            if text:
+                contexts.append(text)
+            if source not in sources:
+                sources.append(source)
+    except Exception:
+        # Fallback to direct Gemini response if Pinecone/Voyage fails
+        pass
 
     context_block = "\n\n---\n\n".join(contexts) if contexts else "No relevant Medicare documents found."
 
@@ -212,8 +217,20 @@ async def ingest_document(file: UploadFile = File(...)):
 def orchestrate(request: OrchestrateRequest):
     if not request.query.strip():
         raise HTTPException(status_code=400, detail="Query cannot be empty.")
-    result = run_supervisor(query=request.query, sector=request.sector or "healthcare")
+    result = run_supervisor(
+        query=request.query,
+        sector=request.sector or "healthcare",
+        thread_id=request.thread_id or "default",
+    )
     return result
+
+
+@app.get("/state/{thread_id}")
+def read_thread_state(thread_id: str):
+    state = get_thread_state(thread_id)
+    if not state:
+        raise HTTPException(status_code=404, detail="No saved state found for this thread_id.")
+    return state
 
 
 @app.post("/ocr")

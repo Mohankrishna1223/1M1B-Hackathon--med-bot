@@ -2,6 +2,7 @@ import os
 from typing import List, Literal, Optional, TypedDict
 
 from google import genai
+from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, StateGraph
 from pinecone import Pinecone
 import voyageai
@@ -25,6 +26,52 @@ class AgentState(TypedDict):
     requires_human_approval: bool
     response: Optional[str]
     sources: List[str]
+    attempts: int
+    fallback_used: bool
+    last_error: Optional[str]
+
+
+def _with_retry_and_fallback(fn, agent_name: str, max_retries: int = 3):
+    """Runs an agent node up to `max_retries` times; falls back gracefully on failure."""
+    def wrapper(state: AgentState) -> AgentState:
+        last_err = None
+        for attempt in range(1, max_retries + 1):
+            try:
+                result = fn(state)
+                return {
+                    **result,
+                    "attempts": attempt,
+                    "fallback_used": False,
+                    "last_error": None,
+                }
+            except Exception as exc:
+                last_err = str(exc)
+
+        # Fallback response after 3 failed attempts
+        fallback_msg = (
+            f"[{agent_name}] failed after {max_retries} attempts ({last_err}). "
+            "Falling back to safe response."
+        )
+        if agent_name == "medical_rag":
+            try:
+                client = _get_gemini_client()
+                res = client.models.generate_content(
+                    model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
+                    contents=f"Answer this {state['sector']} question concisely: {state['query']}",
+                )
+                fallback_msg = res.text or fallback_msg
+            except Exception:
+                pass
+
+        return {
+            **state,
+            "attempts": max_retries,
+            "fallback_used": True,
+            "last_error": last_err,
+            "response": fallback_msg,
+        }
+
+    return wrapper
 
 
 def _get_gemini_client() -> genai.Client:
@@ -37,7 +84,7 @@ def _get_gemini_client() -> genai.Client:
 def classify_intent_node(state: AgentState) -> AgentState:
     """Supervisor node: classifies user intent and determines routing."""
     client = _get_gemini_client()
-    model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+    model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
     prompt = (
         f"You are the Supervisor/Orchestrator for a {state['sector']} multi-agent assistant.\n"
@@ -134,7 +181,7 @@ def _medical_rag_node(state: AgentState) -> AgentState:
         f"Context:\n{context_block}\n\nQuestion: {state['query']}\n\nAnswer:"
     )
     res = client.models.generate_content(
-        model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
+        model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
         contents=prompt,
     )
     return {**state, "response": res.text, "sources": sources}
@@ -143,14 +190,26 @@ def _medical_rag_node(state: AgentState) -> AgentState:
 def build_supervisor_graph():
     graph = StateGraph(AgentState)
 
-    graph.add_node("supervisor", classify_intent_node)
-    graph.add_node("medical_rag", _medical_rag_node)
-    graph.add_node("document_ocr", _placeholder_agent_node("document_ocr"))
-    graph.add_node("prescription_validation", _placeholder_agent_node("prescription_validation"))
-    graph.add_node("pharmacy_discovery", _placeholder_agent_node("pharmacy_discovery"))
-    graph.add_node("order_management", _placeholder_agent_node("order_management"))
-    graph.add_node("delivery", _placeholder_agent_node("delivery"))
-    graph.add_node("preventive_care", _placeholder_agent_node("preventive_care"))
+    graph.add_node("supervisor", _with_retry_and_fallback(classify_intent_node, "supervisor"))
+    graph.add_node("medical_rag", _with_retry_and_fallback(_medical_rag_node, "medical_rag"))
+    graph.add_node("document_ocr", _with_retry_and_fallback(_placeholder_agent_node("document_ocr"), "document_ocr"))
+    graph.add_node(
+        "prescription_validation",
+        _with_retry_and_fallback(_placeholder_agent_node("prescription_validation"), "prescription_validation"),
+    )
+    graph.add_node(
+        "pharmacy_discovery",
+        _with_retry_and_fallback(_placeholder_agent_node("pharmacy_discovery"), "pharmacy_discovery"),
+    )
+    graph.add_node(
+        "order_management",
+        _with_retry_and_fallback(_placeholder_agent_node("order_management"), "order_management"),
+    )
+    graph.add_node("delivery", _with_retry_and_fallback(_placeholder_agent_node("delivery"), "delivery"))
+    graph.add_node(
+        "preventive_care",
+        _with_retry_and_fallback(_placeholder_agent_node("preventive_care"), "preventive_care"),
+    )
 
     graph.set_entry_point("supervisor")
 
@@ -179,13 +238,13 @@ def build_supervisor_graph():
     ]:
         graph.add_edge(node_name, END)
 
-    return graph.compile()
+    return graph.compile(checkpointer=MemorySaver())
 
 
 supervisor_app = build_supervisor_graph()
 
 
-def run_supervisor(query: str, sector: str = "healthcare") -> AgentState:
+def run_supervisor(query: str, sector: str = "healthcare", thread_id: str = "default") -> AgentState:
     initial_state: AgentState = {
         "query": query,
         "sector": sector,
@@ -194,5 +253,15 @@ def run_supervisor(query: str, sector: str = "healthcare") -> AgentState:
         "requires_human_approval": False,
         "response": None,
         "sources": [],
+        "attempts": 0,
+        "fallback_used": False,
+        "last_error": None,
     }
-    return supervisor_app.invoke(initial_state)
+    config = {"configurable": {"thread_id": thread_id}}
+    return supervisor_app.invoke(initial_state, config=config)
+
+
+def get_thread_state(thread_id: str = "default") -> Optional[dict]:
+    config = {"configurable": {"thread_id": thread_id}}
+    snapshot = supervisor_app.get_state(config)
+    return snapshot.values if snapshot else None

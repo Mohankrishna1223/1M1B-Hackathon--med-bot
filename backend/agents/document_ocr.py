@@ -20,7 +20,7 @@ def extract_prescription(file_bytes: bytes, mime_type: str) -> Dict[str, Any]:
     from an uploaded prescription image or PDF using Gemini Vision.
     """
     client = _get_gemini_client()
-    model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+    model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
     prompt = (
         "You are the Document OCR Agent for a healthcare/Medicare assistant.\n"
