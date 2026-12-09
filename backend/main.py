@@ -62,7 +62,7 @@ PINECONE_API_KEY = os.getenv("PINECONE_API_KEY")
 PINECONE_INDEX_NAME = os.getenv("PINECONE_INDEX_NAME", "medicare-rag-index")
 CORS_ORIGINS = os.getenv("CORS_ORIGINS", "*").split(",")
 
-app = FastAPI(title="Juno Medicare RAG Backend", version="1.0.0")
+app = FastAPI(title="Juno Medicare RAG Backend", version="1.0.0", root_path="/api")
 
 @app.middleware("http")
 async def watchdog_middleware(request: Request, call_next):
