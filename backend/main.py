@@ -78,7 +78,7 @@ class OrchestrateRequest(BaseModel):
     sector: Optional[str] = "healthcare"
 
 
-@app.get("/health")
+@app.get("/")
 def health_check():
     return {"status": "ok", "service": "Juno Medicare RAG Backend"}
 
