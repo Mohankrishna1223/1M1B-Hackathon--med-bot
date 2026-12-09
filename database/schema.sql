@@ -140,3 +140,14 @@ create table if not exists public.uploaded_documents (
 insert into storage.buckets (id, name, public)
 values ('documents', 'documents', false)
 on conflict (id) do nothing;
+
+-- 8. Watchdog Request Logs
+create table if not exists public.watchdog_logs (
+  id uuid primary key default gen_random_uuid(),
+  method text not null,
+  path text not null,
+  status_code integer not null,
+  duration_ms numeric(10, 2) not null,
+  client_ip text,
+  created_at timestamptz default now()
+);

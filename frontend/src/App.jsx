@@ -555,6 +555,16 @@ export default function App() {
         onSelectMed={() => setActiveConvId(null)}
         onNewConversation={handleNewConversation}
         onSelectConversation={(id) => setActiveConvId(id)}
+        onRenameConversation={(id, title) =>
+          setConversations((prev) => prev.map((c) => (c.id === id ? { ...c, title } : c)))
+        }
+        onTogglePinConversation={(id) =>
+          setConversations((prev) => prev.map((c) => (c.id === id ? { ...c, pinned: !c.pinned } : c)))
+        }
+        onDeleteConversation={(id) => {
+          setConversations((prev) => prev.filter((c) => c.id !== id));
+          if (activeConvId === id) setActiveConvId(null);
+        }}
         onOpenAccount={() => setModal('account')}
         onOpenSettings={() => setModal('settings')}
       />

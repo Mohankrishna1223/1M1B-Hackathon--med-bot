@@ -27,8 +27,10 @@ from services.supabase_client import (
     get_recent_history,
     get_supabase_client,
     list_documents_metadata,
+    list_watchdog_logs,
     save_chat_turn,
     save_document_metadata,
+    save_watchdog_log,
     upload_document_to_storage,
 )
 
@@ -62,31 +64,20 @@ CORS_ORIGINS = os.getenv("CORS_ORIGINS", "*").split(",")
 
 app = FastAPI(title="Juno Medicare RAG Backend", version="1.0.0")
 
-# Watchdog Request Logger (writes JSONL to backend/logs/watchdog.log + in-memory ring buffer)
-WATCHDOG_LOG_DIR = os.path.join(os.path.dirname(__file__), "logs")
-os.makedirs(WATCHDOG_LOG_DIR, exist_ok=True)
-WATCHDOG_LOG_FILE = os.path.join(WATCHDOG_LOG_DIR, "watchdog.log")
-WATCHDOG_BUFFER: deque = deque(maxlen=100)
-
-
 @app.middleware("http")
 async def watchdog_middleware(request: Request, call_next):
     start = time.perf_counter()
     response = await call_next(request)
     duration_ms = round((time.perf_counter() - start) * 1000, 2)
 
-    entry = {
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "method": request.method,
-        "path": request.url.path,
-        "status_code": response.status_code,
-        "duration_ms": duration_ms,
-        "client_ip": request.client.host if request.client else "unknown",
-    }
-    WATCHDOG_BUFFER.append(entry)
     try:
-        with open(WATCHDOG_LOG_FILE, "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry) + "\n")
+        save_watchdog_log(
+            method=request.method,
+            path=request.url.path,
+            status_code=response.status_code,
+            duration_ms=duration_ms,
+            client_ip=request.client.host if request.client else "unknown",
+        )
     except Exception:
         pass
     return response
@@ -408,8 +399,7 @@ def archive_session(thread_id: str, threshold_minutes: int = 30):
 
 @app.get("/watchdog/logs")
 def get_watchdog_logs(limit: int = 50):
-    logs = list(WATCHDOG_BUFFER)[-limit:]
-    logs.reverse()
+    logs = list_watchdog_logs(limit=limit)
     return {"count": len(logs), "logs": logs}
 
 

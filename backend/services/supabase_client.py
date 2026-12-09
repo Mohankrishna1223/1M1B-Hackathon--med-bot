@@ -174,3 +174,38 @@ def archive_expired_session_context(thread_id: str, threshold_minutes: int = 30)
 
     client.table("session_context").delete().eq("thread_id", thread_id).execute()
     return {"archived": True, "thread_id": thread_id}
+
+
+def save_watchdog_log(
+    method: str,
+    path: str,
+    status_code: int,
+    duration_ms: float,
+    client_ip: str = "unknown",
+) -> None:
+    """Stores a watchdog request log entry in Supabase `watchdog_logs`."""
+    client = get_supabase_client()
+    if not client:
+        return
+    client.table("watchdog_logs").insert({
+        "method": method,
+        "path": path,
+        "status_code": status_code,
+        "duration_ms": duration_ms,
+        "client_ip": client_ip,
+    }).execute()
+
+
+def list_watchdog_logs(limit: int = 50) -> list:
+    """Fetches recent watchdog request logs from Supabase."""
+    client = get_supabase_client()
+    if not client:
+        return []
+    res = (
+        client.table("watchdog_logs")
+        .select("*")
+        .order("created_at", desc=True)
+        .limit(limit)
+        .execute()
+    )
+    return res.data or []
