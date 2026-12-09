@@ -8,7 +8,8 @@ create extension if not exists "pgcrypto";
 -- 1. Users Table
 create table if not exists public.users (
   id uuid primary key default gen_random_uuid(),
-  email text unique,
+  email text unique not null,
+  password_hash text not null default '',
   full_name text not null,
   phone text,
   preferred_language text default 'en-IN',
@@ -16,6 +17,14 @@ create table if not exists public.users (
   allergies jsonb default '[]'::jsonb,
   conditions jsonb default '[]'::jsonb,
   created_at timestamptz default now()
+);
+
+-- 1.1 Login History Table (stores every login event)
+create table if not exists public.login_history (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid references public.users(id) on delete cascade,
+  email text not null,
+  logged_in_at timestamptz default now()
 );
 
 -- 2. Conversations & Session Context
@@ -49,6 +58,15 @@ create table if not exists public.session_context (
   last_error text,
   state_payload jsonb default '{}'::jsonb,
   updated_at timestamptz default now()
+);
+
+create table if not exists public.conversation_history (
+  id uuid primary key default gen_random_uuid(),
+  thread_id text not null,
+  user_query text not null,
+  assistant_response text not null,
+  sources jsonb default '[]'::jsonb,
+  created_at timestamptz default now()
 );
 
 -- 3. Medical Stores & Inventories

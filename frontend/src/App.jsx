@@ -19,6 +19,7 @@ import {
 } from './components/HealthcareModals';
 import { HealthcareIllustration } from './components/Icons';
 import Sidebar from './components/Sidebar';
+import LoginPage from './components/LoginPage';
 import WelcomeScreen from './components/WelcomeScreen';
 import { getCopy } from './i18n/translations';
 
@@ -129,8 +130,29 @@ function makeId(prefix) {
 }
 
 export default function App() {
-  const [conversations, setConversations] = useState(INITIAL_CONVERSATIONS);
-  const [activeConvId, setActiveConvId] = useState(null);
+  const [currentUser, setCurrentUser] = useState(() => {
+    try {
+      const saved = localStorage.getItem('juno_user');
+      return saved ? JSON.parse(saved) : null;
+    } catch {
+      return null;
+    }
+  });
+  const [conversations, setConversations] = useState(() => {
+    try {
+      const saved = localStorage.getItem('juno_conversations');
+      return saved ? JSON.parse(saved) : INITIAL_CONVERSATIONS;
+    } catch {
+      return INITIAL_CONVERSATIONS;
+    }
+  });
+  const [activeConvId, setActiveConvId] = useState(() => {
+    try {
+      return localStorage.getItem('juno_active_conv_id') || null;
+    } catch {
+      return null;
+    }
+  });
   const [language, setLanguage] = useState('en');
   const [composerText, setComposerText] = useState('');
   const [isLoading, setIsLoading] = useState(false);
@@ -138,6 +160,24 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [speakEnabled, setSpeakEnabled] = useState(false);
   const [backendStatus, setBackendStatus] = useState('checking');
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('juno_conversations', JSON.stringify(conversations));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [conversations]);
+
+  useEffect(() => {
+    try {
+      if (activeConvId) {
+        localStorage.setItem('juno_active_conv_id', activeConvId);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, [activeConvId]);
   const [modal, setModal] = useState(null);
   const [notifications, setNotifications] = useState([
     {
@@ -498,6 +538,10 @@ export default function App() {
     activeConversation &&
     (activeConversation.messages.length > 0 ||
       activeConversation.starterPrompts?.length > 0);
+
+  if (!currentUser) {
+    return <LoginPage onLogin={setCurrentUser} />;
+  }
 
   return (
     <div className="med-shell">

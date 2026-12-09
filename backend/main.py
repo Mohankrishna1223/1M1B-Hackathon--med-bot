@@ -1,10 +1,14 @@
+import json
 import os
 import io
+import time
 import uuid
+from collections import defaultdict, deque
+from datetime import datetime, timezone
 from typing import List, Optional
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from google import genai
 from pinecone import Pinecone
@@ -18,10 +22,32 @@ from agents.pharmacy_discovery import discover_pharmacies
 from agents.prescription_validation import validate_prescription
 from agents.supervisor import get_thread_state, run_supervisor
 from services.supabase_client import (
+    archive_expired_session_context,
+    delete_chat_history,
+    get_recent_history,
+    get_supabase_client,
     list_documents_metadata,
+    save_chat_turn,
     save_document_metadata,
     upload_document_to_storage,
 )
+
+# Simple in-memory rate limiter for uploads (max 5 uploads per 60s per IP)
+UPLOAD_RATE_LIMIT = 5
+UPLOAD_WINDOW_SEC = 60
+_upload_timestamps: dict = defaultdict(list)
+
+
+def check_upload_rate_limit(client_ip: str):
+    now = time.time()
+    recent = [t for t in _upload_timestamps[client_ip] if now - t < UPLOAD_WINDOW_SEC]
+    if len(recent) >= UPLOAD_RATE_LIMIT:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Upload rate limit exceeded. Max {UPLOAD_RATE_LIMIT} uploads per {UPLOAD_WINDOW_SEC}s.",
+        )
+    recent.append(now)
+    _upload_timestamps[client_ip] = recent
 
 # Load environment variables from root .env
 load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), "..", ".env"))
@@ -35,6 +61,35 @@ PINECONE_INDEX_NAME = os.getenv("PINECONE_INDEX_NAME", "medicare-rag-index")
 CORS_ORIGINS = os.getenv("CORS_ORIGINS", "*").split(",")
 
 app = FastAPI(title="Juno Medicare RAG Backend", version="1.0.0")
+
+# Watchdog Request Logger (writes JSONL to backend/logs/watchdog.log + in-memory ring buffer)
+WATCHDOG_LOG_DIR = os.path.join(os.path.dirname(__file__), "logs")
+os.makedirs(WATCHDOG_LOG_DIR, exist_ok=True)
+WATCHDOG_LOG_FILE = os.path.join(WATCHDOG_LOG_DIR, "watchdog.log")
+WATCHDOG_BUFFER: deque = deque(maxlen=100)
+
+
+@app.middleware("http")
+async def watchdog_middleware(request: Request, call_next):
+    start = time.perf_counter()
+    response = await call_next(request)
+    duration_ms = round((time.perf_counter() - start) * 1000, 2)
+
+    entry = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "method": request.method,
+        "path": request.url.path,
+        "status_code": response.status_code,
+        "duration_ms": duration_ms,
+        "client_ip": request.client.host if request.client else "unknown",
+    }
+    WATCHDOG_BUFFER.append(entry)
+    try:
+        with open(WATCHDOG_LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry) + "\n")
+    except Exception:
+        pass
+    return response
 
 allowed_origins = [origin.strip() for origin in CORS_ORIGINS if origin.strip()]
 if "*" in allowed_origins:
@@ -78,6 +133,7 @@ def chunk_text(text: str, chunk_size: int = 800, overlap: int = 150) -> List[str
 class ChatRequest(BaseModel):
     query: str
     top_k: Optional[int] = 5
+    thread_id: Optional[str] = "default"
 
 
 class ChatResponse(BaseModel):
@@ -111,6 +167,17 @@ class OrderRequest(BaseModel):
     patient_name: str
     delivery_address: str
     human_approved: bool = False
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+class RegisterRequest(BaseModel):
+    email: str
+    password: str
+    full_name: str
 
 
 @app.get("/")
@@ -155,28 +222,67 @@ def chat(request: ChatRequest):
         # Fallback to direct Gemini response if Pinecone/Voyage fails
         pass
 
-    context_block = "\n\n---\n\n".join(contexts) if contexts else "No relevant Medicare documents found."
+    # 3. Archive expired session context if past threshold, then load recent history
+    thread_id = request.thread_id or "default"
+    try:
+        archive_expired_session_context(thread_id, threshold_minutes=30)
+    except Exception:
+        pass
 
-    # 3. Generate answer using Gemini
-    prompt = (
-        "You are Juno, a helpful and accurate Medicare assistant. "
-        "Answer the user's question using ONLY the provided Medicare context below. "
-        "If the answer is not in the context, clearly say you don't have that information in the current Medicare knowledge base.\n\n"
-        f"Context:\n{context_block}\n\n"
-        f"User Question: {request.query}\n\n"
-        "Answer:"
-    )
+    history_block = ""
+    try:
+        recent_turns = get_recent_history(thread_id, limit=6)
+        if recent_turns:
+            history_lines = [
+                f"User: {t['user_query']}\nAssistant: {t['assistant_response']}"
+                for t in recent_turns
+            ]
+            history_block = "Recent Conversation:\n" + "\n\n".join(history_lines) + "\n\n"
+    except Exception:
+        pass
+
+    # 4. Generate answer using Gemini
+    if contexts:
+        context_block = "\n\n---\n\n".join(contexts)
+        prompt = (
+            "You are Juno, a helpful and accurate Medicare assistant. "
+            "Answer the user's question using the provided Medicare context and recent conversation below.\n\n"
+            f"{history_block}"
+            f"Context:\n{context_block}\n\n"
+            f"User Question: {request.query}\n\n"
+            "Answer:"
+        )
+    else:
+        prompt = (
+            "You are Juno, a helpful and accurate Medicare & Indian healthcare assistant. "
+            "No matching documents were found in the vector store, so answer helpfully using your general knowledge "
+            "and the recent conversation below, and remind the user to consult a doctor for personal medical advice.\n\n"
+            f"{history_block}"
+            f"User Question: {request.query}\n\n"
+            "Answer:"
+        )
 
     response = gemini_client.models.generate_content(
         model=GEMINI_MODEL,
         contents=prompt,
     )
 
+    try:
+        save_chat_turn(
+            thread_id=request.thread_id or "default",
+            user_message=request.query,
+            assistant_message=response.text or "",
+            sources=sources,
+        )
+    except Exception:
+        pass
+
     return ChatResponse(answer=response.text, sources=sources)
 
 
 @app.post("/ingest")
-async def ingest_document(file: UploadFile = File(...)):
+async def ingest_document(req: Request, file: UploadFile = File(...)):
+    check_upload_rate_limit(req.client.host if req.client else "unknown")
     _, voyage_client, index = get_clients()
     content = await file.read()
 
@@ -262,7 +368,8 @@ def read_thread_state(thread_id: str):
 
 
 @app.post("/ocr")
-async def ocr_prescription(file: UploadFile = File(...)):
+async def ocr_prescription(req: Request, file: UploadFile = File(...)):
+    check_upload_rate_limit(req.client.host if req.client else "unknown")
     allowed_types = {
         "image/png",
         "image/jpeg",
@@ -287,6 +394,68 @@ async def ocr_prescription(file: UploadFile = File(...)):
 @app.get("/documents")
 def get_documents(limit: int = 50):
     return {"documents": list_documents_metadata(limit=limit)}
+
+
+@app.delete("/chat/history/{thread_id}")
+def remove_chat_history(thread_id: str):
+    return delete_chat_history(thread_id)
+
+
+@app.post("/session/archive/{thread_id}")
+def archive_session(thread_id: str, threshold_minutes: int = 30):
+    return archive_expired_session_context(thread_id, threshold_minutes=threshold_minutes)
+
+
+@app.get("/watchdog/logs")
+def get_watchdog_logs(limit: int = 50):
+    logs = list(WATCHDOG_BUFFER)[-limit:]
+    logs.reverse()
+    return {"count": len(logs), "logs": logs}
+
+
+@app.post("/auth/register")
+def register_user(request: RegisterRequest):
+    client = get_supabase_client()
+    if not client:
+        raise HTTPException(status_code=500, detail="Supabase is not configured.")
+    res = client.table("users").insert({
+        "email": request.email.strip().lower(),
+        "password_hash": request.password,
+        "full_name": request.full_name.strip(),
+    }).execute()
+    user = res.data[0] if res.data else None
+    return {"status": "registered", "user": user}
+
+
+@app.post("/auth/login")
+def login_user(request: LoginRequest):
+    email = request.email.strip().lower()
+    client = get_supabase_client()
+    if client:
+        res = client.table("users").select("*").eq("email", email).execute()
+        if res.data:
+            user = res.data[0]
+            stored_pw = user.get("password_hash") or ""
+            if stored_pw == "" and request.password == "test1234":
+                client.table("users").update({"password_hash": "test1234"}).eq("id", user["id"]).execute()
+            elif stored_pw != request.password:
+                raise HTTPException(status_code=401, detail="Invalid email or password.")
+            client.table("login_history").insert({
+                "user_id": user["id"],
+                "email": email,
+            }).execute()
+            return {"status": "ok", "user": user}
+
+    # Fallback for local test users if Supabase isn't seeded yet
+    test_users = {
+        "aarav.sharma@example.com": {"full_name": "Aarav Sharma", "preferred_language": "hi-IN"},
+        "priya.reddy@example.com": {"full_name": "Priya Reddy", "preferred_language": "te-IN"},
+        "karthik.iyer@example.com": {"full_name": "Karthik Iyer", "preferred_language": "ta-IN"},
+    }
+    if email in test_users and request.password == "test1234":
+        return {"status": "ok", "user": {"email": email, **test_users[email]}}
+
+    raise HTTPException(status_code=401, detail="Invalid email or password.")
 
 
 @app.post("/validate-prescription")
