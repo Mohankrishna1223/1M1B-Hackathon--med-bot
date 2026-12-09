@@ -1,0 +1,179 @@
+import os
+import io
+import uuid
+from typing import List, Optional
+
+from dotenv import load_dotenv
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from google import genai
+from pinecone import Pinecone
+from pydantic import BaseModel
+from pypdf import PdfReader
+import voyageai
+
+# Load environment variables from root .env
+load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), "..", ".env"))
+
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+VOYAGE_API_KEY = os.getenv("voyage_apikey") or os.getenv("VOYAGE_API_KEY")
+VOYAGE_EMBEDDING_MODEL = os.getenv("VOYAGE_EMBEDDING_MODEL", "voyage-3")
+PINECONE_API_KEY = os.getenv("PINECONE_API_KEY")
+PINECONE_INDEX_NAME = os.getenv("PINECONE_INDEX_NAME", "medicare-rag-index")
+CORS_ORIGINS = os.getenv("CORS_ORIGINS", "*").split(",")
+
+app = FastAPI(title="Juno Medicare RAG Backend", version="1.0.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[origin.strip() for origin in CORS_ORIGINS],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def get_clients():
+    if not GEMINI_API_KEY or GEMINI_API_KEY == "your_gemini_api_key_here":
+        raise HTTPException(status_code=500, detail="GEMINI_API_KEY is not configured in .env")
+    if not VOYAGE_API_KEY:
+        raise HTTPException(status_code=500, detail="voyage_apikey is not configured in .env")
+    if not PINECONE_API_KEY or PINECONE_API_KEY == "your_pinecone_api_key_here":
+        raise HTTPException(status_code=500, detail="PINECONE_API_KEY is not configured in .env")
+
+    gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+    voyage_client = voyageai.Client(api_key=VOYAGE_API_KEY)
+    pc = Pinecone(api_key=PINECONE_API_KEY)
+    index = pc.Index(PINECONE_INDEX_NAME)
+    return gemini_client, voyage_client, index
+
+
+def chunk_text(text: str, chunk_size: int = 800, overlap: int = 150) -> List[str]:
+    chunks = []
+    start = 0
+    text = text.strip()
+    while start < len(text):
+        end = start + chunk_size
+        chunks.append(text[start:end])
+        start += chunk_size - overlap
+    return [c.strip() for c in chunks if c.strip()]
+
+
+class ChatRequest(BaseModel):
+    query: str
+    top_k: Optional[int] = 5
+
+
+class ChatResponse(BaseModel):
+    answer: str
+    sources: List[str]
+
+
+@app.get("/health")
+def health_check():
+    return {"status": "ok", "service": "Juno Medicare RAG Backend"}
+
+
+@app.post("/chat", response_model=ChatResponse)
+def chat(request: ChatRequest):
+    if not request.query.strip():
+        raise HTTPException(status_code=400, detail="Query cannot be empty.")
+
+    gemini_client, voyage_client, index = get_clients()
+
+    # 1. Embed the user query using Voyage AI
+    embed_result = voyage_client.embed(
+        [request.query],
+        model=VOYAGE_EMBEDDING_MODEL,
+        input_type="query",
+    )
+    query_vector = embed_result.embeddings[0]
+
+    # 2. Query Pinecone for relevant Medicare context
+    search_results = index.query(
+        vector=query_vector,
+        top_k=request.top_k,
+        include_metadata=True,
+    )
+
+    contexts = []
+    sources = []
+    for match in search_results.get("matches", []):
+        metadata = match.get("metadata", {})
+        text = metadata.get("text", "")
+        source = metadata.get("source", "unknown")
+        if text:
+            contexts.append(text)
+        if source not in sources:
+            sources.append(source)
+
+    context_block = "\n\n---\n\n".join(contexts) if contexts else "No relevant Medicare documents found."
+
+    # 3. Generate answer using Gemini
+    prompt = (
+        "You are Juno, a helpful and accurate Medicare assistant. "
+        "Answer the user's question using ONLY the provided Medicare context below. "
+        "If the answer is not in the context, clearly say you don't have that information in the current Medicare knowledge base.\n\n"
+        f"Context:\n{context_block}\n\n"
+        f"User Question: {request.query}\n\n"
+        "Answer:"
+    )
+
+    response = gemini_client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=prompt,
+    )
+
+    return ChatResponse(answer=response.text, sources=sources)
+
+
+@app.post("/ingest")
+async def ingest_document(file: UploadFile = File(...)):
+    _, voyage_client, index = get_clients()
+    content = await file.read()
+
+    if file.filename.lower().endswith(".pdf"):
+        reader = PdfReader(io.BytesIO(content))
+        text = "\n".join(page.extract_text() or "" for page in reader.pages)
+    elif file.filename.lower().endswith((".txt", ".md")):
+        text = content.decode("utf-8", errors="ignore")
+    else:
+        raise HTTPException(status_code=400, detail="Only .pdf, .txt, and .md files are supported.")
+
+    chunks = chunk_text(text)
+    if not chunks:
+        raise HTTPException(status_code=400, detail="No text could be extracted from the file.")
+
+    # Embed chunks with Voyage AI
+    embed_result = voyage_client.embed(
+        chunks,
+        model=VOYAGE_EMBEDDING_MODEL,
+        input_type="document",
+    )
+
+    vectors = []
+    for i, (chunk, embedding) in enumerate(zip(chunks, embed_result.embeddings)):
+        vectors.append({
+            "id": f"{file.filename}-{uuid.uuid4().hex[:8]}-{i}",
+            "values": embedding,
+            "metadata": {
+                "text": chunk,
+                "source": file.filename,
+            },
+        })
+
+    # Upsert in batches of 100
+    batch_size = 100
+    for i in range(0, len(vectors), batch_size):
+        index.upsert(vectors=vectors[i : i + batch_size])
+
+    return {"status": "success", "filename": file.filename, "chunks_ingested": len(chunks)}
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    host = os.getenv("HOST", "0.0.0.0")
+    port = int(os.getenv("PORT", 8000))
+    uvicorn.run("main:app", host=host, port=port, reload=True)
