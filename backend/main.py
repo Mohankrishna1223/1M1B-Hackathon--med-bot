@@ -12,6 +12,7 @@ from pydantic import BaseModel
 from pypdf import PdfReader
 import voyageai
 
+from agents.document_ocr import extract_prescription
 from agents.supervisor import run_supervisor
 
 # Load environment variables from root .env
@@ -184,6 +185,29 @@ def orchestrate(request: OrchestrateRequest):
         raise HTTPException(status_code=400, detail="Query cannot be empty.")
     result = run_supervisor(query=request.query, sector=request.sector or "healthcare")
     return result
+
+
+@app.post("/ocr")
+async def ocr_prescription(file: UploadFile = File(...)):
+    allowed_types = {
+        "image/png",
+        "image/jpeg",
+        "image/jpg",
+        "image/webp",
+        "application/pdf",
+    }
+    content_type = (file.content_type or "").lower()
+    if content_type not in allowed_types:
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported file type. Upload PNG, JPG, WEBP, or PDF.",
+        )
+
+    file_bytes = await file.read()
+    if not file_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+    return extract_prescription(file_bytes=file_bytes, mime_type=content_type)
 
 
 if __name__ == "__main__":
