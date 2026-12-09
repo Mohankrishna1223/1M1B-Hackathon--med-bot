@@ -3,6 +3,8 @@ from typing import List, Literal, Optional, TypedDict
 
 from google import genai
 from langgraph.graph import END, StateGraph
+from pinecone import Pinecone
+import voyageai
 
 IntentType = Literal[
     "medical_rag",
@@ -92,11 +94,57 @@ def _placeholder_agent_node(agent_name: str):
     return node
 
 
+def _medical_rag_node(state: AgentState) -> AgentState:
+    pinecone_key = os.getenv("PINECONE_API_KEY")
+    voyage_key = os.getenv("voyage_apikey") or os.getenv("VOYAGE_API_KEY")
+    if not pinecone_key or pinecone_key == "your_pinecone_api_key_here" or not voyage_key:
+        return {
+            **state,
+            "response": "Medical RAG Agent is ready, but PINECONE_API_KEY or voyage_apikey is not configured in .env.",
+        }
+
+    voyage_client = voyageai.Client(api_key=voyage_key)
+    pc = Pinecone(api_key=pinecone_key)
+    index = pc.Index(os.getenv("PINECONE_INDEX_NAME", "medicare-rag-index"))
+
+    embed_result = voyage_client.embed(
+        [state["query"]],
+        model=os.getenv("VOYAGE_EMBEDDING_MODEL", "voyage-3"),
+        input_type="query",
+    )
+    search_results = index.query(
+        vector=embed_result.embeddings[0],
+        top_k=5,
+        include_metadata=True,
+    )
+
+    contexts, sources = [], []
+    for match in search_results.get("matches", []):
+        meta = match.get("metadata", {})
+        if meta.get("text"):
+            contexts.append(meta["text"])
+        if meta.get("source") and meta["source"] not in sources:
+            sources.append(meta["source"])
+
+    context_block = "\n\n---\n\n".join(contexts) if contexts else "No relevant documents found."
+    client = _get_gemini_client()
+    prompt = (
+        f"You are Juno, a helpful {state['sector']} assistant. "
+        "Answer using ONLY the provided context.\n\n"
+        f"Context:\n{context_block}\n\nQuestion: {state['query']}\n\nAnswer:"
+    )
+    res = client.models.generate_content(
+        model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
+        contents=prompt,
+    )
+    return {**state, "response": res.text, "sources": sources}
+
+
 def build_supervisor_graph():
     graph = StateGraph(AgentState)
 
     graph.add_node("supervisor", classify_intent_node)
-    graph.add_node("medical_rag", _placeholder_agent_node("medical_rag"))
+    graph.add_node("medical_rag", _medical_rag_node)
     graph.add_node("document_ocr", _placeholder_agent_node("document_ocr"))
     graph.add_node("prescription_validation", _placeholder_agent_node("prescription_validation"))
     graph.add_node("pharmacy_discovery", _placeholder_agent_node("pharmacy_discovery"))
